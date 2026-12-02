@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest                         # rent a macOS machine from GitHub (has Xcode installed)
+    runs-on: macos-15                        # rent a macOS machine from GitHub (has Xcode installed)
 
     # Make the inputs available as normal variables in every step.
     # (Safer than pasting ${{ inputs.x }} directly into scripts)
