@@ -1,0 +1,151 @@
+# ============================================================
+#  Build IPA – builds an unsigned .ipa from any GitHub iOS repo
+#  Runs on GitHub's macOS servers -> you don't need a Mac.
+#  Put this file at:  .github/workflows/build-ipa.yml
+#  ty claude <3
+# ============================================================
+
+# Name that shows up in the "Actions" tab of your repo
+name: Build IPA
+
+# "workflow_dispatch" = you start it by hand with a button and fill in fields
+on:
+  workflow_dispatch:
+    inputs:
+      repo_url:                                   # field 1: link to the app's repo
+        description: "GitHub link of the app (e.g. https://github.com/owner/app)"
+        required: true
+      tag:                                        # field 2: which release/version
+        description: "Release tag or branch (e.g. v1.2.0)"
+        required: true
+      scheme:                                     # field 3: optional, only if auto-detect picks the wrong one
+        description: "Optional: Xcode scheme name (empty = detect automatically)"
+        required: false
+        default: ""
+
+# Lets the workflow create a release in YOUR repo (so you can download the IPA on your iPhone)
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest                         # rent a macOS machine from GitHub (has Xcode installed)
+
+    # Make the inputs available as normal variables in every step.
+    # (Safer than pasting ${{ inputs.x }} directly into scripts)
+    env:
+      REPO_URL: ${{ inputs.repo_url }}
+      TAG: ${{ inputs.tag }}
+      SCHEME: ${{ inputs.scheme }}
+
+    steps:
+      # ---------- 1. Turn the link into "owner/repo" ----------
+      - name: Read repo name from link
+        id: repo                                  # id so later steps can read the result
+        run: |
+          REPO="${REPO_URL#https://github.com/}"  # cut off "https://github.com/"
+          REPO="${REPO%.git}"                     # cut off ".git" at the end, if there
+          REPO=$(echo "$REPO" | cut -d/ -f1,2)    # keep only "owner/repo" (drops /tree/main etc.)
+          echo "Repo: $REPO"                      # print it in the log so you can check it
+          echo "name=$REPO" >> "$GITHUB_OUTPUT"   # save it as an output called "name"
+
+      # ---------- 2. Download the app's source code ----------
+      - name: Download source code
+        uses: actions/checkout@v4                 # official GitHub action for downloading repos
+        with:
+          repository: ${{ steps.repo.outputs.name }}   # the owner/repo from step 1
+          ref: ${{ inputs.tag }}                       # the release tag you typed in
+          path: app                                    # put it in a folder called "app"
+          submodules: recursive                        # also download repos that are linked inside it
+
+      # ---------- 3. Install dependencies (only if the app uses CocoaPods) ----------
+      - name: Install CocoaPods (if needed)
+        working-directory: app
+        run: |
+          PODFILE=$(find . -name Podfile -not -path "*/Pods/*" | head -n 1)   # look for a Podfile
+          if [ -n "$PODFILE" ]; then                  # -n = "is not empty" -> we found one
+            cd "$(dirname "$PODFILE")"                # go to the folder that has the Podfile
+            pod install                               # download the libraries the app needs
+          else
+            echo "No Podfile, skipping."
+          fi
+
+      # ---------- 4. Find the Xcode project and scheme ----------
+      - name: Find Xcode project and scheme
+        working-directory: app
+        run: |
+          # A .xcworkspace (CocoaPods) is preferred, else the normal .xcodeproj
+          WS=$(find . -name "*.xcworkspace" -not -path "*.xcodeproj/*" -not -path "*/Pods/*" -not -path "*/.swiftpm/*" | head -n 1)
+          PROJ=$(find . -name "*.xcodeproj" -not -path "*/Pods/*" | head -n 1)
+
+          if [ -n "$WS" ]; then
+            TYPE=workspace; FILE="$WS"            # use the workspace
+          elif [ -n "$PROJ" ]; then
+            TYPE=project; FILE="$PROJ"            # use the project
+          else
+            echo "::error::No Xcode project found in this repo."   # red error in GitHub
+            exit 1                                                  # stop the workflow
+          fi
+
+          # If you didn't type a scheme, take the first one that isn't from "Pods"
+          if [ -z "$SCHEME" ]; then               # -z = "is empty"
+            SCHEME=$(xcodebuild "-$TYPE" "$FILE" -list -json | jq -r '(.workspace // .project).schemes[]' | grep -v -i pods | head -n 1)
+          fi
+
+          echo "Using $TYPE: $FILE  |  Scheme: $SCHEME"
+          # Save for the next steps (GITHUB_ENV = variables for all following steps)
+          echo "TYPE=$TYPE" >> "$GITHUB_ENV"
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
+
+      # ---------- 5. Build the app WITHOUT signing ----------
+      - name: Build app (unsigned)
+        working-directory: app
+        run: |
+          xcodebuild "-$TYPE" "$FILE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$GITHUB_WORKSPACE/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          # -configuration Release   = optimized version (not debug)
+          # -destination generic iOS = build for real iPhones (not the simulator)
+          # -derivedDataPath         = put the output in a known folder "build"
+          # CODE_SIGNING_...=NO      = don't sign (needs a paid Apple account; SideStore/Sideloadly sign it later)
+
+      # ---------- 6. Pack the .app into an .ipa ----------
+      - name: Package IPA
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)  # find the built app
+          if [ -z "$APP" ]; then
+            echo "::error::No .app was built."
+            exit 1
+          fi
+          NAME=$(basename "$APP" .app)            # e.g. "MyApp.app" -> "MyApp"
+          mkdir Payload                           # an IPA is just a zip with a "Payload" folder
+          cp -R "$APP" Payload/                   # copy the app into it
+          zip -qry "$NAME-$TAG.ipa" Payload       # zip it (-q quiet, -r folders, -y keep links) and name it .ipa
+          echo "IPA_FILE=$NAME-$TAG.ipa" >> "$GITHUB_ENV"   # remember the filename
+          echo "Built: $NAME-$TAG.ipa"
+
+      # ---------- 7a. Save the IPA as a download in the Actions run ----------
+      - name: Upload as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA_FILE }}               # name of the download
+          path: ${{ env.IPA_FILE }}               # the file to upload
+
+      # ---------- 7b. Also publish it as a release (easy to download on iPhone) ----------
+      - name: Publish as release
+        env:
+          GH_TOKEN: ${{ github.token }}           # login token GitHub gives every workflow automatically
+        run: |
+          gh release create "build-${{ github.run_number }}" "$IPA_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "${{ steps.repo.outputs.name }} $TAG" \
+            --notes "Unsigned IPA built from https://github.com/${{ steps.repo.outputs.name }} at $TAG"
+          # build-<number> = unique tag per run, so running it twice never crashes
+          # --repo = your builder repo (not the app's repo)
